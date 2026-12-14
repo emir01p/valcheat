@@ -1,0 +1,26 @@
+name: Build ValCheat
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout código
+        uses: actions/checkout@v4
+
+      - name: Configurar CMake
+        run: cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
+
+      - name: Compilar
+        run: cmake --build build --config Release
+
+      - name: Subir ejecutable
+        uses: actions/upload-artifact@v4
+        with:
+          name: ValCheat-exe
+          path: build/Release/ValCheat.exe
