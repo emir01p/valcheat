@@ -1,6 +1,9 @@
 cmake_minimum_required(VERSION 3.20)
-project(ValCheat CXX)
+project(ValCheat LANGUAGES CXX)
+
 set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+
 add_executable(ValCheat src/main.cpp)
-target_include_directories(ValCheat PRIVATE src)
-target_link_libraries(ValCheat user32 gdi32)
+
+target_link_libraries(ValCheat user32 gdi32 psapi)
