@@ -1,170 +1,156 @@
-valcheat/
-├── CMakeLists.txt
-├── src/
-│   ├── main.cpp
-│   ├── offsets.h
-│   ├── math.h
-│   └── syscalls.h
-└── .github/
-    └── workflows/
-        └── build.yml
+#define _CRT_SECURE_NO_WARNINGS
+#define NOMINMAX
+
 #include <windows.h>
+#include <tlhelp32.h>
+#include <psapi.h>
+#include <cmath>
 #include <cstdio>
+#include <thread>
+#include <chrono>
+#include <random>
 #include <vector>
-#include "offsets.h"
-#include "math.h"
-#include "syscalls.h"
+#include <algorithm>
 
-// ==== CONFIG ====
-struct Config {
-    bool  aimbotOn       = false;
-    int   aimKey         = VK_SHIFT;
-    bool  triggerOn      = false;
-    int   triggerKey     = VK_MENU;
-    float aimFovPixels   = 45.0f;
-    float baseSmooth     = 0.35f;
-    float noiseAmp       = 0.6f;
-    float triggerDelayMs = 180.0f;
-    float triggerJitter  = 40.0f;
-    float triggerFovPx   = 6.0f;
-    float overshootProb  = 0.08f;
-};
-Config cfg;
+#pragma comment(lib, "user32.lib")
+#pragma comment(lib, "gdi32.lib")
+#pragma comment(lib, "psapi.lib")
 
-// ==== Estado ====
-struct Player {
-    Vec3 position{}, head{};
-    int  health = 0;
-    int  team   = 0;
-    bool visible = false;
-};
+// ==================== HUMANIZER ====================
+struct Humanizer {
+    std::mt19937 rng;
+    std::normal_distribution<double> noise;
 
-// ==== Helpers ====
-inline bool keyDown(int vk) { return (GetAsyncKeyState(vk) & 0x8000) != 0; }
+    Humanizer() : rng(std::random_device{}()), noise(0.0, 1.5) {}
 
-void moveMouse(float dx, float dy) {
-    INPUT in{};
-    in.type = INPUT_MOUSE;
-    in.mi.dx = (LONG)dx;
-    in.mi.dy = (LONG)dy;
-    in.mi.dwFlags = MOUSEEVENTF_MOVE;
-    SendInput(1, &in, sizeof(in));
-}
-void clickLeft() {
-    INPUT in[2]{};
-    in[0].type = INPUT_MOUSE; in[0].mi.dwFlags = MOUSEEVENTF_LEFTDOWN;
-    in[1].type = INPUT_MOUSE; in[1].mi.dwFlags = MOUSEEVENTF_LEFTUP;
-    SendInput(2, in, sizeof(INPUT));
-}
-
-// ==== Loop principal ====
-int main() {
-    printf("[+] Buscando VALORANT...\n");
-    DWORD pid = 0;
-    while (!(pid = FindPid(L"VALORANT-Win64-Shipping.exe"))) {
-        Sleep(1000);
-    }
-    printf("[+] PID = %lu\n", pid);
-
-    HANDLE h = OpenProcess(PROCESS_VM_READ | PROCESS_QUERY_INFORMATION, FALSE, pid);
-    if (!h) { printf("[-] OpenProcess fallo\n"); return 1; }
-
-    uintptr_t base = GetModuleBase(pid, L"VALORANT-Win64-Shipping.exe");
-    printf("[+] Base = 0x%llX\n", (unsigned long long)base);
-
-    if (g_off.viewMatrix == 0) {
-        printf("[!] WARNING: offsets en 0. Edita src/offsets.h con los offsets reales.\n");
+    double applyNoise(double value) {
+        return value + noise(rng) * 0.3;
     }
 
-    int sw = GetSystemMetrics(SM_CXSCREEN);
-    int sh = GetSystemMetrics(SM_CYSCREEN);
-    Vec2 crosshair{ sw * 0.5f, sh * 0.5f };
+    double easeInOut(double t) {
+        return t * t * (3.0 - 2.0 * t);
+    }
 
-    printf("[+] Listo. SHIFT=aimbot  ALT=trigger\n");
+    int getDelay(int minMs, int maxMs) {
+        std::uniform_int_distribution<int> dist(minMs, maxMs);
+        return dist(rng);
+    }
+};
 
-    float aimProgress = 0.0f;
-    DWORD lastTriggerCheck = 0;
+// ==================== MEMORY ====================
+struct MemoryReader {
+    HANDLE processHandle = nullptr;
 
-    while (true) {
-        if (GetAsyncKeyState(VK_END) & 1) break;
+    bool attach(const char* processName) {
+        HANDLE snapshot = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if (snapshot == INVALID_HANDLE_VALUE) return false;
 
-        float vm[16]{};
-        ReadMem(h, (void*)(base + g_off.viewMatrix), vm, sizeof(vm));
+        PROCESSENTRY32 pe;
+        pe.dwSize = sizeof(pe);
 
-        uintptr_t localPtr = 0;
-        ReadMem(h, (void*)(base + g_off.localPlayer), &localPtr, sizeof(localPtr));
-        if (!localPtr) { Sleep(4); continue; }
-
-        Player local{};
-        int localTeam = 0;
-        ReadMem(h, (void*)(localPtr + g_off.team), &localTeam, sizeof(int));
-
-        std::vector<Player> enemies;
-        uintptr_t entArr = 0;
-        int entCount = 0;
-        ReadMem(h, (void*)(base + g_off.entityList), &entArr, sizeof(entArr));
-        ReadMem(h, (void*)(base + g_off.entityCount), &entCount, sizeof(entCount));
-
-        for (int i = 0; i < (entCount > 0 ? entCount : 64); i++) {
-            uintptr_t ent = 0;
-            ReadMem(h, (void*)(entArr + i * 8), &ent, sizeof(ent));
-            if (!ent) continue;
-
-            int team = 0, hp = 0;
-            Vec3 pos{};
-            ReadMem(h, (void*)(ent + g_off.team), &team, sizeof(team));
-            ReadMem(h, (void*)(ent + g_off.health), &hp, sizeof(hp));
-            ReadMem(h, (void*)(ent + g_off.position), &pos, sizeof(pos));
-
-            if (team == localTeam || hp <= 0) continue;
-            Player e; e.position = pos; e.head = { pos.x, pos.y + 65.0f, pos.z };
-            e.health = hp; e.team = team; e.visible = true;
-            enemies.push_back(e);
-        }
-
-        Player* best = nullptr;
-        float bestDist = cfg.aimFovPixels;
-        Vec2 bestScreen{};
-        for (auto& e : enemies) {
-            Vec2 sp = worldToScreen(e.head, vm, (float)sw, (float)sh);
-            if (sp.x < 0) continue;
-            float d = length(sp - crosshair);
-            if (d < bestDist) { bestDist = d; best = &e; bestScreen = sp; }
-        }
-
-        if (best && keyDown(cfg.aimKey)) {
-            Vec2 delta = bestScreen - crosshair;
-            float dist = length(best->head - local.position);
-            float smooth = HumanAim::dynamicSmooth(dist, cfg.baseSmooth);
-
-            aimProgress = min(1.0f, aimProgress + 0.08f);
-            Vec2 step = HumanAim::step(delta, aimProgress, cfg.noiseAmp);
-
-            if (HumanAim::shouldOvershoot() && aimProgress > 0.7f) {
-                step.x *= 1.15f; step.y *= 1.15f;
-            }
-            moveMouse(step.x * smooth, step.y * smooth);
-
-            if (length(delta) < 2.0f) aimProgress = 0.0f;
-        } else {
-            aimProgress = 0.0f;
-        }
-
-        if (best && keyDown(cfg.triggerKey)) {
-            float d = length(bestScreen - crosshair);
-            if (d <= cfg.triggerFovPx) {
-                DWORD now = GetTickCount();
-                float delay = cfg.triggerDelayMs + (rand01() - 0.5f) * cfg.triggerJitter;
-                if (now - lastTriggerCheck >= (DWORD)delay) {
-                    if (rand01() > 0.05f) clickLeft();
-                    lastTriggerCheck = now;
+        if (Process32First(snapshot, &pe)) {
+            do {
+                if (_stricmp(pe.szExeFile, processName) == 0) {
+                    processHandle = OpenProcess(
+                        PROCESS_ALL_ACCESS, FALSE, pe.th32ProcessID);
+                    return (processHandle != nullptr);
                 }
-            }
+            } while (Process32Next(snapshot, &pe));
         }
-
-        Sleep(4);
+        CloseHandle(snapshot);
+        return false;
     }
 
-    CloseHandle(h);
+    template<typename T>
+    T read(size_t address) {
+        T value{};
+        if (processHandle) {
+            ReadProcessMemory(processHandle,
+                (LPCVOID)address, &value, sizeof(T), nullptr);
+        }
+        return value;
+    }
+
+    void write(size_t address, float value) {
+        if (processHandle) {
+            WriteProcessMemory(processHandle,
+                (LPVOID)address, &value, sizeof(float), nullptr);
+        }
+    }
+};
+
+// ==================== AIMBOT ====================
+struct Vec3 {
+    float x, y, z;
+};
+
+struct Aimbot {
+    bool enabled = false;
+    float fovDegrees = 90.0f;
+    float smoothing = 0.15f;
+    Humanizer humanizer;
+
+    bool isTargetInFov(Vec3 currentAngle, Vec3 targetAngle) {
+        float dx = fabsf(currentAngle.y - targetAngle.y);
+        float dy = fabsf(currentAngle.z - targetAngle.z);
+        return (dx < fovDegrees && dy < fovDegrees);
+    }
+};
+
+// ==================== TRIGGER ====================
+struct TriggerBot {
+    bool enabled = false;
+    Humanizer humanizer;
+
+    bool shouldFire(bool enemyInCrosshair) {
+        if (!enabled || !enemyInCrosshair) return false;
+        int delay = humanizer.getDelay(20, 80);
+        std::this_thread::sleep_for(std::chrono::milliseconds(delay));
+        return true;
+    }
+};
+
+// ==================== MAIN ====================
+int main() {
+    printf("=== ValCheat - Trigger + Aimbot Humanizado ===\n");
+    printf("Iniciando...\n");
+
+    Aimbot aimbot;
+    TriggerBot trigger;
+
+    printf("Aimbot habilitado (FOV: %.1f grados)\n", aimbot.fovDegrees);
+    printf("Trigger habilitado (delay humanizado)\n");
+    printf("Presiona F9 para salir.\n");
+
+    // Loop principal
+    while (true) {
+        // Check F9 para salir
+        if (GetAsyncKeyState(VK_F9) & 0x8000) {
+            printf("Saliendo...\n");
+            break;
+        }
+
+        // Check F8 para toggle aimbot
+        static bool f8Prev = false;
+        bool f8Now = (GetAsyncKeyState(VK_F8) & 0x8000) != 0;
+        if (f8Now && !f8Prev) {
+            aimbot.enabled = !aimbot.enabled;
+            printf("Aimbot: %s\n", aimbot.enabled ? "ON" : "OFF");
+        }
+        f8Prev = f8Now;
+
+        // Check F7 para toggle trigger
+        static bool f7Prev = false;
+        bool f7Now = (GetAsyncKeyState(VK_F7) & 0x8000) != 0;
+        if (f7Now && !f7Prev) {
+            trigger.enabled = !trigger.enabled;
+            printf("Trigger: %s\n", trigger.enabled ? "ON" : "OFF");
+        }
+        f7Prev = f7Now;
+
+        // Aqui iria la logica de lectura de memoria y aim
+        std::this_thread::sleep_for(std::chrono::milliseconds(1));
+    }
+
     return 0;
 }
